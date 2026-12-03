@@ -10,7 +10,11 @@ A personal trading dashboard for the Indian markets (NSE / BSE). It covers:
 * the **best entry and exit time of day** for each pick, based on when that stock has actually made its daily low and high over the last ~60 sessions
 * a **trade tracker** for the trades you take, a log of **how past picks performed**, and a **backtest**
 
-## Run it (first time takes ~2 minutes to install)
+## Run it online (phone + laptop, nothing to install)
+
+Follow **SETUP_ONLINE.md**: Google Sheet for your trade log, then GitHub, then Streamlit Community Cloud. About 15 minutes, once.
+
+## Run it on your own computer (first time takes ~2 minutes to install)
 
 You need **Python 3.10+** (python.org).
 

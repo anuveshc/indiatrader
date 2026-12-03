@@ -10,7 +10,8 @@ import plotly.graph_objects as go
 import streamlit as st
 from plotly.subplots import make_subplots
 
-from trader import backtest, config, tracker
+from trader import backtest, config, storage, tracker
+from trader.storage import StorageError
 from trader.data import demo_mode, fetch_intraday
 from trader.indicators import vwap_intraday
 from trader.news import fetch_news, market_news
@@ -59,7 +60,11 @@ if go_btn or "res" not in st.session_state:
     bar.empty()
     r0 = st.session_state.res
     if "picks" in r0 and not r0["picks"].empty:
-        tracker.save_picks(r0["picks"], exchange)
+        try:
+            r0["picks_saved"] = tracker.save_picks(r0["picks"], exchange)
+        except StorageError as e:
+            r0["picks_saved"] = False
+            st.warning(f"Today's picks were not saved: {e}")
 
 res = st.session_state.res
 if "error" in res:
@@ -76,7 +81,8 @@ c1.metric(f"{config.BENCHMARK_NAME[res['exchange']]}", f"{regime.get('index_clos
 c2.metric("Market regime", regime["label"])
 c3.metric("Breadth (> 50-DMA)", f"{regime['breadth']:.0f}%")
 c4.metric("Data as of", str(as_of))
-st.caption(f"Universe: {res['universe_source']} · Corporate actions: {res['events_source']}")
+st.caption(f"Universe: {res['universe_source']} · Corporate actions: {res['events_source']} · "
+           f"Trades & picks saved to: {storage.label()}")
 if regime["label"] == "Bearish":
     st.error("Market regime is bearish - long setups fail more often. Consider half position sizes or staying in cash.")
 elif regime["label"] == "Choppy":
@@ -109,8 +115,11 @@ with tabs[0]:
             })
         b1, b2 = st.columns([1, 1])
         if b1.button("➕ Add all picks to my trade tracker (as Planned)"):
-            n = tracker.add_planned(picks, res["exchange"])
-            st.success(f"Added {n} planned trades - see the Trade tracker tab.")
+            try:
+                n = tracker.add_planned(picks, res["exchange"])
+                st.success(f"Added {n} planned trades - see the Trade tracker tab.")
+            except StorageError as e:
+                st.error(str(e))
         b2.download_button("⬇️ Download picks (CSV)", picks.drop(columns=["why"], errors="ignore").to_csv(index=False),
                            file_name=f"top_picks_{as_of}.csv", mime="text/csv")
 
@@ -249,41 +258,59 @@ with tabs[3]:
                    "most swing traders avoid holding new positions into results.")
 
 # ------------------------------------------------------------------ TAB 5: tracker
-with tabs[4]:
+def render_tracker():
     st.subheader("My trades")
-    st.caption("Edit status to Open when you enter, Closed (with exit price) when you exit. Saved to data/trades.csv.")
-    trades = tracker.load_trades()
+    st.caption(f"Edit status to Open when you enter, Closed (with exit price) when you exit, then click Save. "
+               f"Saved to: {storage.label()}.")
+    try:
+        trades = tracker.load_trades()
+    except StorageError as e:
+        st.error(str(e))
+        return
     last_px = {s: float(f["close"].iloc[-1]) for s, f in res["feats"].items()}
     edited = st.data_editor(trades, num_rows="dynamic", width="stretch", hide_index=True,
                             column_config={"status": st.column_config.SelectboxColumn(
                                 options=["Planned", "Open", "Closed", "Cancelled"])})
     if st.button("💾 Save trades"):
-        tracker.save_trades(edited)
-        st.success("Saved.")
+        try:
+            tracker.save_trades(edited)
+            st.success("Saved.")
+        except StorageError as e:
+            st.error(str(e))
     live = tracker.live_status(edited, last_px)
     if not live.empty:
         st.markdown("**Live status vs plan**")
-        st.dataframe(live[["symbol", "status", "qty", "entry", "stop", "t1", "t2", "ltp", "pnl_rs", "pnl_%", "action"]],
-                     hide_index=True, width="stretch")
-        openpos = live[live["status"].isin(["Open", "Closed"])]
-        st.metric("Total P&L (open + closed)", f"₹{openpos['pnl_rs'].sum():,.0f}")
+        st.dataframe(live[["symbol", "status", "qty", "entry", "stop", "t1", "t2", "ltp", "pnl_rs", "pnl_%",
+                           "action"]], hide_index=True, width="stretch")
+        booked = live[live["status"].isin(["Open", "Closed"])]
+        st.metric("Total P&L (open + closed)", f"₹{booked['pnl_rs'].sum():,.0f}")
 
     st.divider()
     st.subheader("How past recommendations performed")
-    hist = tracker.load_picks()
+    try:
+        hist = tracker.load_picks()
+    except StorageError as e:
+        st.error(str(e))
+        return
+    hist = hist[hist["exchange"] == res["exchange"]]
     if hist.empty:
         st.info("Picks are saved every time you run the analysis. Come back after a few sessions.")
-    else:
-        hist = hist[hist["exchange"] == res["exchange"]]
-        ev_p = tracker.evaluate_picks(hist, res["daily"])
-        if not ev_p.empty:
-            done = ev_p[ev_p.get("r_multiple").notna()] if "r_multiple" in ev_p else pd.DataFrame()
-            if not done.empty:
-                m1, m2, m3 = st.columns(3)
-                m1.metric("Triggered picks", len(done))
-                m2.metric("Win rate", f"{(done['r_multiple'] > 0).mean():.0%}")
-                m3.metric("Avg R per trade", f"{done['r_multiple'].mean():+.2f}")
-            st.dataframe(ev_p, hide_index=True, width="stretch")
+        return
+    ev_p = tracker.evaluate_picks(hist, res["daily"])
+    if ev_p.empty:
+        return
+    if "r_multiple" in ev_p:
+        done = ev_p[ev_p["r_multiple"].notna()]
+        if not done.empty:
+            m1, m2, m3 = st.columns(3)
+            m1.metric("Triggered picks", len(done))
+            m2.metric("Win rate", f"{(done['r_multiple'] > 0).mean():.0%}")
+            m3.metric("Avg R per trade", f"{done['r_multiple'].mean():+.2f}")
+    st.dataframe(ev_p, hide_index=True, width="stretch")
+
+
+with tabs[4]:
+    render_tracker()
 
 # ------------------------------------------------------------------ TAB 6: backtest
 with tabs[5]:
