@@ -7,9 +7,12 @@ import pandas as pd
 
 from . import config
 from .corporate import event_flags, upcoming_events, yahoo_events
-from .data import fetch_daily, fetch_intraday
+from .data import fetch_daily, fetch_intraday, split_partial_session
 from .news import aggregate_sentiment, fetch_news
 from .scoring import build_panel, market_regime, pick_top, rank_today
+from .sectors import analyse_sectors, fetch_sector_history, map_stock_to_sector, nse_snapshot
+from . import smartmoney
+from .storage import StorageError, read_table, write_table
 from .timing import analyse, timing_advice
 from .universe import get_universe, parse_custom
 
@@ -32,7 +35,7 @@ def load_universe(choice: str, exchange: str, custom_text: str = "") -> tuple[pd
 def run(exchange: str = "NSE", universe_choice: str = "NIFTY 100", custom_text: str = "",
         capital: float = 500000, risk_pct: float = 1.0, min_score: float = config.DEFAULT_MIN_SCORE,
         top_n: int = 10, with_news: bool = True, with_events: bool = True, with_timing: bool = True,
-        progress=None) -> dict:
+        with_sectors: bool = True, with_smart: bool = True, include_smart: bool = True, progress=None) -> dict:
     def step(msg, frac):
         if progress:
             progress(msg, frac)
@@ -43,7 +46,7 @@ def run(exchange: str = "NSE", universe_choice: str = "NIFTY 100", custom_text: 
 
     step(f"Downloading 2 years of daily prices for {len(syms)} stocks", 0.08)
     bench_sym = config.BENCHMARK[exchange]
-    daily = fetch_daily(syms + [bench_sym], exchange, period="2y")
+    daily = split_partial_session(fetch_daily(syms + [bench_sym], exchange, period="2y"))
     bench = daily.pop(bench_sym, None)
 
     step("Computing indicators and scores", 0.45)
@@ -76,8 +79,41 @@ def run(exchange: str = "NSE", universe_choice: str = "NIFTY 100", custom_text: 
             sentiment[r["symbol"]] = aggregate_sentiment(n)
 
     flags = {s: event_flags(s, events) for s in syms}
-    ranked = rank_today(feats, pts, total, universe, capital, risk_pct, sentiment, flags)
+
+    smart = {"table": pd.DataFrame(), "points": pd.DataFrame(), "participant": pd.DataFrame(),
+             "flows": pd.DataFrame(), "regime": {}, "status": {}}
+    if with_smart:
+        step("Reading institutional footprints (delivery, open interest)", 0.8)
+        fields, oi = smartmoney.load_panels(syms, n_days=30)
+        smart["points"], smart["table"] = smartmoney.compute_signals(fields, oi)
+        step("Reading FII / DII positioning", 0.83)
+        smart["participant"] = smartmoney.load_participant_history(60)
+        smart["flows"] = update_flows(smartmoney.fetch_fii_dii_today())
+        smart["regime"] = smartmoney.smart_regime(smart["participant"], smart["flows"])
+        smart["status"] = smartmoney.status()
+    smart_tbl = smart["table"] if not smart["table"].empty else None
+    ranked = rank_today(feats, pts, total, universe, capital, risk_pct, sentiment, flags, smart_tbl, include_smart)
+    ranked["sector_index"] = [map_stock_to_sector(r.symbol, r.company, r.sector) for r in ranked.itertuples()]
+
+    sectors = {"table": pd.DataFrame(), "rrg": {}, "returns": pd.DataFrame(), "used": {}, "hist": {}}
+    if with_sectors:
+        step("Analysing NSE sectoral indices", 0.84)
+        shist, used = fetch_sector_history()
+        nifty = bench if exchange == "NSE" else fetch_daily(["^NSEI"], "NSE", period="2y").get("^NSEI")
+        nifty = split_partial_session({"n": nifty})["n"] if nifty is not None else None
+        shist = split_partial_session(shist)
+        sectors = analyse_sectors(shist, nifty, ranked, feats, None, nse_snapshot())
+        sectors.update({"used": used, "hist": shist, "nifty": nifty})
+        if not sectors["table"].empty:
+            status = sectors["table"].set_index("sector")["rotation"]
+            ranked["sector_trend"] = ranked["sector_index"].map(status).fillna("-")
+    if "sector_trend" not in ranked:
+        ranked["sector_trend"] = "-"
+
     picks = pick_top(ranked, top_n, min_score)
+    if not sectors["table"].empty and "top_picks" in sectors["table"]:
+        counts = picks["sector_index"].value_counts() if not picks.empty else pd.Series(dtype=int)
+        sectors["table"]["top_picks"] = sectors["table"]["sector"].map(counts).fillna(0).astype(int)
 
     timing = {}
     if with_timing and not picks.empty:
@@ -95,4 +131,31 @@ def run(exchange: str = "NSE", universe_choice: str = "NIFTY 100", custom_text: 
     step("Done", 1.0)
     return {"universe": universe, "universe_source": usrc, "daily": daily, "bench": bench, "feats": feats,
             "pts": pts, "total": total, "ranked": ranked, "picks": picks, "regime": regime,
-            "events": events, "events_source": esrc, "news": news, "timing": timing, "exchange": exchange}
+            "events": events, "events_source": esrc, "news": news, "timing": timing, "exchange": exchange,
+            "sectors": sectors, "smart": smart, "include_smart": include_smart}
+
+
+FLOW_COLS = ["date", "fii_net", "dii_net"]
+
+
+def update_flows(today: dict | None) -> pd.DataFrame:
+    """Keeps a day-by-day history of FII/DII net cash flows in your storage (Google Sheet or CSV)."""
+    path = config.DATA_DIR / "flows.csv"
+    try:
+        hist = read_table("Flows", FLOW_COLS, path)
+    except StorageError:
+        hist = pd.DataFrame(columns=FLOW_COLS)
+    if today and pd.notna(today.get("date")):
+        d = pd.Timestamp(today["date"]).strftime("%Y-%m-%d")
+        hist = hist[hist["date"].astype(str) != d]
+        hist = pd.concat([hist, pd.DataFrame([{"date": d, "fii_net": today.get("fii_net"),
+                                                "dii_net": today.get("dii_net")}])], ignore_index=True)
+        try:
+            write_table("Flows", hist.sort_values("date"), FLOW_COLS, path)
+        except StorageError:
+            pass
+    if hist.empty:
+        return pd.DataFrame(columns=["fii_net", "dii_net"])
+    out = hist.assign(date=pd.to_datetime(hist["date"], errors="coerce")).dropna(subset=["date"])
+    out = out.set_index("date").sort_index()
+    return out[["fii_net", "dii_net"]].apply(pd.to_numeric, errors="coerce").tail(60)

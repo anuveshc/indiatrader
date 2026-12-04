@@ -8,6 +8,8 @@ A personal trading dashboard for the Indian markets (NSE / BSE). It covers:
 * **corporate actions & board meetings** (dividends, bonus, splits, buybacks, results) from NSE filings
 * the **daily top 10**, each with a full trade plan: buy-above trigger, entry zone, stop loss, two targets, quantity for your capital and risk
 * the **best entry and exit time of day** for each pick, based on when that stock has actually made its daily low and high over the last ~60 sessions
+* a **sector analysis** tab built on NSE's sectoral indices (returns, rotation, breadth)
+* a **smart money** tab: delivery %, futures open-interest build-up, FII positioning and FII/DII flows. These can feed into the score, and the backtest can compare the score with and without them
 * a **trade tracker** for the trades you take, a log of **how past picks performed**, and a **backtest**
 
 ## Run it online (phone + laptop, nothing to install)

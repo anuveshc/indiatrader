@@ -54,3 +54,46 @@ General rules the app follows:
 * The sentiment score uses keywords, so it can misread sarcasm or complex headlines. Always read the headline itself.
 * NSE's website sometimes blocks automated requests or non-Indian IP addresses. When that happens, the app falls back to Yahoo's earnings/dividend calendar.
 * The backtest ignores taxes (STCG) and uses today's index members (survivorship bias), so treat its results as optimistic.
+
+## Sector analysis (🏭 Sectors tab)
+
+The tab tracks NSE's sectoral indices: NIFTY Bank, Private Bank, PSU Bank, Financial Services, IT, Auto, Pharma, Healthcare, FMCG, Metal, Realty, Energy, Oil & Gas, Media, Consumer Durables, Infra, Consumption, Commodities, PSE, Services and MNC.
+
+* **Returns** over 1 day, 1 week, 1 month, 3 months, 6 months and 1 year. In the heatmap, each column is coloured on its own scale, so you can compare sectors within a period.
+* **vs NIFTY 3M**: the sector's 3-month return minus NIFTY 50's.
+* **Sector score (0-100)**: the same trend / momentum / breakout / ADX rules used for stocks, plus relative strength ranked across sectors.
+* **Rotation (Relative Rotation Graph)**:
+  * The x-axis is relative strength vs NIFTY, where 100 means moving in line with it.
+  * The y-axis is the momentum of that relative strength.
+  * Sectors usually rotate clockwise: 🔵 Improving → 🟢 Leading → 🟡 Weakening → 🔴 Lagging.
+  * Long trades in Leading or Improving sectors have the wind behind them. Picks in Lagging sectors deserve extra caution.
+* **Breadth inside your top 100**: how many of the sector's stocks are in your universe, the share above their 50-DMA, their average score, and how many made today's picks.
+* **Adv/Dec and P/E** come from NSE's live feed. NSE blocks cloud servers, so these columns appear only when you run the app on your own computer.
+* Every stock is mapped to its nearest sectoral index using NSE's industry classification. The **Sector trend** column in Top picks and All 100 stocks shows that sector's rotation status.
+
+## Smart money (🏦 Smart money tab)
+
+Prices move when big institutions buy or sell. This tab tracks their footprints using NSE's free daily files.
+
+**Per stock (adds −14 to +14 points to the score when the sidebar switch is on):**
+
+* **Delivery (−6 to +8).** Delivered shares are those actually taken into demat accounts, as opposed to intraday churn. The app compares the last 3 days with the prior 20-day average.
+  * Price up with delivery 1.5x normal or more: +8. At 1.2x or more: +5. Above normal: +2.
+  * Price down with heavy delivery means distribution: −3 to −6.
+* **Futures open interest over 3 sessions (−6 to +6):**
+  * Long build-up (price ↑, OI ↑): +6
+  * Short covering (price ↑, OI ↓): +3
+  * Long unwinding (price ↓, OI ↓): −3
+  * Short build-up (price ↓, OI ↑): −6
+  * Stocks without F&O contracts get 0.
+
+**Market-wide (sets the position-size suggestion; does not change stock scores):**
+
+* **FII index-futures positioning**: the % of FII index-futures contracts that are long, from NSE's participant-wise open interest file.
+  * The app judges it against its own last 60 sessions, not fixed levels, because FIIs can stay net short for very long stretches.
+  * Very low readings can also come before sharp short-covering rallies.
+* **FII / DII net cash buying**: NSE's daily provisional figures. Each day's number is saved to your storage (Google Sheet or CSV), so the history builds up over time.
+
+**Is it working?** In the Backtest tab, **Compare with vs without smart money** runs the same backtest twice over the same days, and shows whether the smart-money points improved the expectancy per trade.
+
+**Data access.** The stock-level files come from NSE's archive server (nsearchives.nseindia.com). NSE's live FII/DII feed blocks most cloud servers. The **Data sources** table at the bottom of the tab shows what loaded. If something can't be reached, the app carries on without it.

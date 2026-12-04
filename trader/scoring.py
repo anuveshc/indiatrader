@@ -88,6 +88,7 @@ def trade_plan(f_row: pd.Series, capital: float, risk_pct: float) -> dict:
         "setup": setup_type(f_row),
         "entry_trigger": round(trigger, 2),
         "entry_zone": f"{trigger:,.2f} - {zone_hi:,.2f}",
+        "zone_high": round(zone_hi, 2),
         "stop": round(stop, 2),
         "t1": round(trigger + config.T1_R * risk_ps, 2),
         "t2": round(trigger + config.T2_R * risk_ps, 2),
@@ -150,7 +151,8 @@ def market_regime(bench: pd.DataFrame | None, feats: dict[str, pd.DataFrame]) ->
 
 
 def rank_today(feats, pts, total, universe: pd.DataFrame, capital: float, risk_pct: float,
-               sentiment: dict[str, float] | None = None, flags: dict[str, list[str]] | None = None) -> pd.DataFrame:
+               sentiment: dict[str, float] | None = None, flags: dict[str, list[str]] | None = None,
+               smart: pd.DataFrame | None = None, include_smart: bool = True) -> pd.DataFrame:
     """Latest-day ranking table for the whole universe."""
     meta = universe.set_index("symbol")
     rows = []
@@ -162,6 +164,12 @@ def rank_today(feats, pts, total, universe: pd.DataFrame, capital: float, risk_p
         sent = (sentiment or {}).get(s, 0.0)
         fl = (flags or {}).get(s, [])
         adj = 5 * sent - (5 if any("Results" in x for x in fl) else 0)
+        sm_pts, sm_sig = 0.0, "-"
+        if smart is not None and s in smart.index:
+            sm_pts = float(smart.at[s, "smart_money"]) if pd.notna(smart.at[s, "smart_money"]) else 0.0
+            sm_sig = smart.at[s, "smart_signal"]
+        if include_smart:
+            adj += sm_pts
         plan = trade_plan(fr, capital, risk_pct)
         rows.append({
             "symbol": s,
@@ -181,7 +189,10 @@ def rank_today(feats, pts, total, universe: pd.DataFrame, capital: float, risk_p
             **{k: round(float(pr[k]), 1) for k in
                ["trend", "momentum", "rel_strength", "breakout", "volume", "strength", "penalty"]},
             **plan,
-            "why": reasons(fr, pr),
+            "smart_money": sm_pts,
+            "smart_signal": sm_sig,
+            "why": reasons(fr, pr) + ([f"Smart money: {sm_sig}"] if sm_sig not in ("-", "No clear institutional footprint")
+                                      else []),
             "as_of": f.index[-1].date(),
         })
     df = pd.DataFrame(rows)

@@ -12,7 +12,7 @@ from plotly.subplots import make_subplots
 
 from trader import backtest, config, storage, tracker
 from trader.storage import StorageError
-from trader.data import demo_mode, fetch_intraday
+from trader.data import demo_mode, fetch_intraday, fetch_quotes, market_is_open, nse_quote_url
 from trader.indicators import vwap_intraday
 from trader.news import fetch_news, market_news
 from trader.pipeline import run
@@ -40,7 +40,12 @@ with st.sidebar:
     with_news = st.toggle("Include news sentiment", True)
     with_events = st.toggle("Include corporate actions", True)
     with_timing = st.toggle("Intraday entry/exit timing", True)
+    with_smart = st.toggle("Smart-money data (delivery, OI, FII/DII)", True)
+    include_smart = st.toggle("Add smart-money points to score", True, disabled=not with_smart,
+                              help="Adds -14 to +14 points from institutional footprints. Compare both in the Backtest tab.")
     go_btn = st.button("🔄 Run / refresh analysis", type="primary", width="stretch")
+    px_btn = st.button("⚡ Refresh prices only (CMP)", width="stretch",
+                       help="Updates current market prices without re-running the full analysis.")
     st.caption("Data: Yahoo Finance (≈15 min delayed), NSE filings, Google News. "
                "Market hours 09:15-15:30 IST (07:45-14:00 Dubai).")
     st.caption("⚠️ Educational screening tool, not investment advice. Rules-based signals can and do lose money. "
@@ -56,7 +61,8 @@ def _progress_cb(bar):
 if go_btn or "res" not in st.session_state:
     bar = st.progress(0.0, text="Starting…")
     st.session_state.res = run(exchange, universe_choice, custom, capital, risk_pct, min_score, top_n,
-                               with_news, with_events, with_timing, progress=_progress_cb(bar))
+                               with_news, with_events, with_timing, with_smart=with_smart,
+                               include_smart=include_smart and with_smart, progress=_progress_cb(bar))
     bar.empty()
     r0 = st.session_state.res
     if "picks" in r0 and not r0["picks"].empty:
@@ -74,8 +80,303 @@ if "error" in res:
 ranked, picks, regime = res["ranked"], res["picks"], res["regime"]
 as_of = ranked["as_of"].iloc[0]
 
+
+@st.cache_data(ttl=60, show_spinner="Fetching current prices…")
+def get_quotes(symbols: tuple, exch: str) -> pd.DataFrame:
+    return fetch_quotes(list(symbols), exch)
+
+
+if px_btn:
+    get_quotes.clear()
+quotes = get_quotes(tuple(ranked["symbol"]), res["exchange"])
+q = quotes.set_index("symbol") if not quotes.empty else pd.DataFrame(columns=["cmp", "day_chg_pct", "quote_time"])
+
+
+def with_live(df: pd.DataFrame) -> pd.DataFrame:
+    """Adds CMP, today's change, quote time and an NSE link to a table with a 'symbol' column."""
+    out = df.copy()
+    out["cmp"] = out["symbol"].map(q["cmp"]).fillna(out.get("close"))
+    out["day_chg_%"] = out["symbol"].map(q["day_chg_pct"])
+    out["nse"] = out["symbol"].map(nse_quote_url)
+    if "entry_trigger" in out:
+        def vs_plan(r):
+            c = r["cmp"]
+            if pd.isna(c):
+                return "-"
+            if c <= r["stop"]:
+                return "❌ Below stop - skip"
+            if c < r["entry_trigger"]:
+                return f"⏳ Wait - {100 * (r['entry_trigger'] / c - 1):.1f}% below trigger"
+            if c <= r["zone_high"]:
+                return "✅ In buy zone"
+            return "⚠️ Above zone - don't chase"
+        out["vs_plan"] = out.apply(vs_plan, axis=1)
+    return out
+
+
+LIVE_COLS = {
+    "smart_money": st.column_config.NumberColumn("Smart money", format="%+.0f",
+                                                 help="Institutional footprint points (-14 to +14)"),
+    "smart_signal": st.column_config.TextColumn("Institutional signal", width="large"),
+    "sector_index": st.column_config.TextColumn("Sector index"),
+    "sector_trend": st.column_config.TextColumn("Sector trend", help="Rotation of the stock's NSE sector index vs NIFTY"),
+    "cmp": st.column_config.NumberColumn("CMP ₹", format="%.2f", help="Current market price (≈15 min delayed)"),
+    "day_chg_%": st.column_config.NumberColumn("Today %", format="%+.2f"),
+    "nse": st.column_config.LinkColumn("NSE", display_text="Open ↗", help="Open this stock's quote page on NSE"),
+    "vs_plan": st.column_config.TextColumn("Now vs plan", width="medium"),
+    "close": st.column_config.NumberColumn("Last close ₹", format="%.2f"),
+}
+qt = quotes["quote_time"].max() if not quotes.empty else "-"
+price_note = (f"Prices as of {qt} IST (≈15 min delayed) · market {'OPEN' if market_is_open() else 'closed'} · "
+              f"plans use the last completed session ({as_of})")
+
+# ------------------------------------------------------------------ sectors tab
+Q_COLORS = {"Leading": "#16a34a", "Weakening": "#d97706", "Lagging": "#dc2626", "Improving": "#2563eb", "-": "#999"}
+
+
+def render_sectors():
+    sec = res.get("sectors") or {}
+    t = sec.get("table", pd.DataFrame())
+    if t is None or t.empty:
+        st.info("Sector data isn't available right now (the sector indices couldn't be downloaded). "
+                "Try Run / refresh again in a few minutes.")
+        return
+    st.subheader("Sector analysis - NSE sectoral indices")
+    lead = t[t["quadrant"] == "Leading"]["sector"].tolist()
+    impr = t[t["quadrant"] == "Improving"]["sector"].tolist()
+    m1, m2, m3, m4 = st.columns(4)
+    m1.metric("Sectors in uptrend", f"{(t['trend'] == 'Uptrend').sum()} / {len(t)}")
+    m2.metric("Strongest sector", t.iloc[0]["sector"].replace("NIFTY ", ""), f"{t.iloc[0]['1M %']:+.1f}% 1M")
+    m3.metric("Weakest sector", t.iloc[-1]["sector"].replace("NIFTY ", ""), f"{t.iloc[-1]['1M %']:+.1f}% 1M")
+    m4.metric("Leading now", str(len(lead)), ", ".join(x.replace("NIFTY ", "") for x in lead[:3]) or "none",
+              delta_color="off")
+    st.caption("**Rotation** compares each sector with NIFTY 50: 🟢 Leading = outperforming and gaining strength · "
+               "🟡 Weakening = still outperforming but losing steam · 🔴 Lagging = underperforming · "
+               "🔵 Improving = underperforming but turning up. Money tends to rotate Improving → Leading → "
+               "Weakening → Lagging. Best long ideas usually come from Leading and Improving sectors."
+               + (f"  \nWatch: **{', '.join(impr)}** are turning up." if impr else ""))
+
+    cols = ["rank", "sector", "nse", "rotation", "score", "trend", "last", "1D %", "1W %", "1M %", "3M %", "6M %",
+            "1Y %", "rs_3m", "rsi", "advances", "declines", "pe", "stocks_in_universe", "pct_above_50dma",
+            "avg_stock_score", "top_picks", "best_stock"]
+    view = t[[c for c in cols if c in t.columns]].dropna(axis=1, how="all")
+    pct = {c: st.column_config.NumberColumn(c, format="%+.2f") for c in ["1D %", "1W %", "1M %", "3M %", "6M %", "1Y %"]}
+    st.dataframe(view, hide_index=True, width="stretch", column_config={
+        **pct,
+        "nse": st.column_config.LinkColumn("NSE", display_text="Open ↗", help="Index page on NSE"),
+        "rotation": st.column_config.TextColumn("Rotation"),
+        "score": st.column_config.ProgressColumn("Sector score", min_value=0, max_value=100, format="%.0f"),
+        "last": st.column_config.NumberColumn("Index", format="%.2f"),
+        "rs_3m": st.column_config.NumberColumn("vs NIFTY 3M", format="%+.2f",
+                                               help="3-month return minus NIFTY 50's 3-month return (percentage points)"),
+        "advances": st.column_config.NumberColumn("Adv", help="Stocks up today (NSE live)"),
+        "declines": st.column_config.NumberColumn("Dec", help="Stocks down today (NSE live)"),
+        "pe": st.column_config.NumberColumn("P/E", format="%.1f"),
+        "stocks_in_universe": st.column_config.NumberColumn("In top 100"),
+        "pct_above_50dma": st.column_config.NumberColumn("% > 50-DMA", format="%.0f%%",
+                                                         help="Of this sector's stocks in your top 100"),
+        "avg_stock_score": st.column_config.NumberColumn("Avg stock score", format="%.0f"),
+        "top_picks": st.column_config.NumberColumn("Picks today"),
+        "best_stock": "Best stock",
+    })
+    if "advances" not in view.columns:
+        st.caption("Advances/declines and P/E come from NSE's live feed, which blocks cloud servers. "
+                   "They appear when you run the app on your own computer.")
+
+    left, right = st.columns(2)
+    with left:
+        st.markdown("**Returns heatmap (%)**")
+        r = sec["returns"].copy()
+        r.index = [i.replace("NIFTY ", "") for i in r.index]
+        zc = r / r.abs().max().replace(0, 1)     # colour each period on its own scale (sign kept)
+        hm = go.Figure(go.Heatmap(z=zc.values, x=list(r.columns), y=list(r.index), colorscale="RdYlGn", zmid=0,
+                                  zmin=-1, zmax=1, customdata=r.values,
+                                  text=[[f"{v:+.1f}" if pd.notna(v) else "" for v in row] for row in r.values],
+                                  texttemplate="%{text}", hovertemplate="%{y} %{x}: %{customdata:+.2f}%<extra></extra>",
+                                  showscale=False))
+        hm.update_layout(height=40 + 26 * len(r), margin=dict(l=10, r=10, t=10, b=10),
+                         yaxis=dict(autorange="reversed"), xaxis=dict(side="top"))
+        st.plotly_chart(hm, width="stretch")
+    with right:
+        st.markdown("**Sector rotation vs NIFTY 50 (last ~6 weeks)**")
+        fr = go.Figure()
+        allx = pd.concat([d["ratio"] for d in sec["rrg"].values()]).dropna()
+        ally = pd.concat([d["mom"] for d in sec["rrg"].values()]).dropna()
+        pad = 0.5
+        x0, x1 = min(allx.min(), 100) - pad, max(allx.max(), 100) + pad
+        y0, y1 = min(ally.min(), 100) - pad, max(ally.max(), 100) + pad
+        for (xa, xb, ya, yb, colr, lab, lx, ly) in [
+            (100, x1, 100, y1, "rgba(22,163,74,0.08)", "LEADING", x1, y1),
+            (100, x1, y0, 100, "rgba(217,119,6,0.08)", "WEAKENING", x1, y0),
+            (x0, 100, y0, 100, "rgba(220,38,38,0.08)", "LAGGING", x0, y0),
+            (x0, 100, 100, y1, "rgba(37,99,235,0.08)", "IMPROVING", x0, y1)]:
+            fr.add_shape(type="rect", x0=xa, x1=xb, y0=ya, y1=yb, fillcolor=colr, line_width=0, layer="below")
+            fr.add_annotation(x=lx, y=ly, text=lab, showarrow=False, font=dict(size=11, color="#888"),
+                              xanchor="right" if lx == x1 else "left", yanchor="top" if ly == y1 else "bottom")
+        qmap = t.set_index("sector")["quadrant"]
+        for name, d in sec["rrg"].items():
+            d = d.dropna()
+            if d.empty:
+                continue
+            colr = Q_COLORS.get(qmap.get(name, "-"), "#999")
+            short = name.replace("NIFTY ", "")
+            fr.add_trace(go.Scatter(x=d["ratio"], y=d["mom"], mode="lines", line=dict(color=colr, width=1),
+                                    opacity=0.5, showlegend=False, hoverinfo="skip"))
+            fr.add_trace(go.Scatter(x=[d["ratio"].iloc[-1]], y=[d["mom"].iloc[-1]], mode="markers+text",
+                                    marker=dict(color=colr, size=9), text=[short], textposition="top center",
+                                    textfont=dict(size=10), showlegend=False,
+                                    hovertemplate=f"{short}<br>RS-ratio %{{x:.2f}}<br>RS-momentum %{{y:.2f}}<extra></extra>"))
+        fr.update_layout(height=40 + 26 * len(t), margin=dict(l=10, r=10, t=10, b=10),
+                         xaxis=dict(title="Relative strength (100 = same as NIFTY)", range=[x0, x1], zeroline=False),
+                         yaxis=dict(title="Momentum of relative strength", range=[y0, y1], zeroline=False))
+        st.plotly_chart(fr, width="stretch")
+
+    st.markdown("#### Drill into a sector")
+    choice = st.selectbox("Sector", t["sector"].tolist(), key="sector_pick")
+    row = t.set_index("sector").loc[choice]
+    c1, c2 = st.columns([3, 2])
+    with c1:
+        h = sec["hist"].get(choice)
+        nifty = sec.get("nifty")
+        if h is not None and nifty is not None:
+            a = h["close"].tail(252)
+            b = nifty["close"].reindex(a.index).ffill()
+            fc = go.Figure()
+            fc.add_trace(go.Scatter(x=a.index, y=100 * a / a.iloc[0], name=choice, line=dict(color=ACCENT, width=2)))
+            fc.add_trace(go.Scatter(x=b.index, y=100 * b / b.iloc[0], name="NIFTY 50",
+                                    line=dict(color="#888", width=1.5, dash="dot")))
+            fc.update_layout(height=360, margin=dict(l=10, r=10, t=30, b=10), yaxis_title="Growth of 100 (1 year)",
+                             legend=dict(orientation="h", y=1.08), title=f"{choice} vs NIFTY 50")
+            st.plotly_chart(fc, width="stretch")
+    with c2:
+        st.metric("Rotation", row["rotation"])
+        st.metric("Sector score", f"{row['score']:.0f} / 100", row["trend"], delta_color="off")
+        st.metric("3M vs NIFTY", f"{row['rs_3m']:+.1f} pts")
+        st.link_button(f"Open {choice} on NSE ↗", row["nse"], width="stretch")
+        st.caption(f"Data: Yahoo ticker {sec.get('used', {}).get(choice, '-')}")
+    stocks = ranked[ranked["sector_index"] == choice]
+    if stocks.empty:
+        st.info("None of your top-100 stocks are mapped to this index.")
+    else:
+        st.markdown(f"**Your top-100 stocks in {choice}** ({len(stocks)})")
+        sv = with_live(stocks)[["symbol", "nse", "company", "cmp", "day_chg_%", "score", "trend", "momentum",
+                                "rel_strength", "rsi", "setup", "entry_trigger", "stop"]]
+        st.dataframe(sv, hide_index=True, width="stretch", column_config={
+            **LIVE_COLS, "score": st.column_config.ProgressColumn("Score", min_value=0, max_value=100, format="%.0f"),
+            "entry_trigger": st.column_config.NumberColumn("Buy above", format="₹%.2f"),
+            "stop": st.column_config.NumberColumn("Stop", format="₹%.2f")})
+    st.caption("Stocks are matched to the nearest NSE sectoral index using NSE's industry classification "
+               "(e.g. Capital Goods and Telecom → NIFTY INFRA, Chemicals → NIFTY COMMODITIES).")
+
+
+# ------------------------------------------------------------------ smart money tab
+def render_smart():
+    sm = res.get("smart") or {}
+    st.subheader("Smart money - what institutions are doing")
+    reg = sm.get("regime") or {}
+    stat = sm.get("status") or {}
+    if not stat:
+        st.info("Smart-money data is switched off in the sidebar.")
+        return
+
+    c1, c2, c3, c4 = st.columns(4)
+    c1.metric("Institutional regime", reg.get("label", "Unknown"))
+    if "fii_long_pct" in reg:
+        c2.metric("FII index futures long", f"{reg['fii_long_pct']:.1f}%", f"{reg['fii_long_chg5']:+.1f} pts (5d)")
+        c3.metric("vs last 60 sessions", f"{reg['fii_long_pctile']:.0f}th pct", delta_color="off")
+    if "fii_5d" in reg:
+        c4.metric("FII / DII net (recent)", f"₹{reg['fii_5d']:,.0f} cr", f"DII ₹{reg['dii_5d']:,.0f} cr",
+                  delta_color="off")
+    for d in reg.get("detail", []):
+        st.markdown(f"- {d}")
+    if reg.get("label") == "Cautious":
+        st.warning(f"Institutions look defensive. {reg.get('size')}.")
+    st.caption(f"Smart-money points are **{'included in' if res.get('include_smart') else 'NOT included in'}** "
+               "the stock scores (change this in the sidebar).")
+
+    left, right = st.columns(2)
+    part = sm.get("participant")
+    with left:
+        st.markdown("**FII positioning in index futures (% of contracts long)**")
+        if part is None or part.empty:
+            st.info("Not available - NSE's participant file couldn't be downloaded from this server.")
+        else:
+            lp = part["fii_long_pct"]
+            fp = go.Figure(go.Scatter(x=lp.index, y=lp.values, line=dict(color=ACCENT, width=2), name="FII long %"))
+            for q, lab in [(0.3, "30th pct"), (0.7, "70th pct")]:
+                fp.add_hline(y=float(lp.quantile(q)), line_dash="dot", line_color="#999", annotation_text=lab)
+            fp.update_layout(height=300, margin=dict(l=10, r=10, t=10, b=10), yaxis_title="% long")
+            st.plotly_chart(fp, width="stretch")
+            st.caption("Rising = foreign funds adding bullish bets on the index. Very low readings mean they are heavily "
+                       "short, which can also fuel sharp short-covering rallies.")
+    flows = sm.get("flows")
+    with right:
+        st.markdown("**FII / DII net cash buying (₹ crore)**")
+        if flows is None or flows.empty:
+            st.info("No FII/DII history yet. NSE's live FII/DII feed blocks most cloud servers. When it is reachable "
+                    "(e.g. running on your own computer) each day's figure is saved to your storage and the "
+                    "history builds up here.")
+        else:
+            ff = go.Figure()
+            xd = [d.strftime("%d %b") for d in flows.index]
+            ff.add_trace(go.Bar(x=xd, y=flows["fii_net"], name="FII", marker_color="#2563eb"))
+            ff.add_trace(go.Bar(x=xd, y=flows["dii_net"], name="DII", marker_color="#f59e0b"))
+            ff.update_layout(barmode="group", height=300, margin=dict(l=10, r=10, t=10, b=10),
+                             legend=dict(orientation="h", y=1.1))
+            st.plotly_chart(ff, width="stretch")
+
+    st.markdown("#### Institutional footprint by stock")
+    tbl = sm.get("table")
+    if tbl is None or tbl.empty:
+        st.info("Delivery and open-interest data couldn't be downloaded from NSE on this server, so stock-level "
+                "smart-money scores are unavailable. Scores fall back to the technical engine only.")
+    else:
+        view = with_live(ranked[["symbol", "company", "score", "close"]]).merge(
+            tbl.drop(columns=["smart_signal"]).rename_axis("symbol").reset_index(), on="symbol", how="left")
+        view["smart_signal"] = view["symbol"].map(tbl["smart_signal"])
+        f = st.radio("Show", ["All", "Accumulation / long build-up", "Distribution / short build-up"],
+                     horizontal=True, key="smart_filter")
+        if f.startswith("Accum"):
+            view = view[view["smart_money"] > 0]
+        elif f.startswith("Distr"):
+            view = view[view["smart_money"] < 0]
+        cols = ["symbol", "nse", "company", "cmp", "smart_money", "smart_signal", "deliv_pct", "deliv_pct_avg20",
+                "deliv_ratio", "price_chg_3d_%", "oi_signal", "oi_chg_3d_%", "score"]
+        st.dataframe(view.sort_values("smart_money", ascending=False)[cols], hide_index=True, width="stretch",
+                     height=520, column_config={
+                         **LIVE_COLS,
+                         "deliv_pct": st.column_config.NumberColumn("Delivery % today", format="%.1f"),
+                         "deliv_pct_avg20": st.column_config.NumberColumn("Delivery % (20d avg)", format="%.1f"),
+                         "deliv_ratio": st.column_config.NumberColumn("Delivered qty vs normal", format="%.2fx",
+                                                                      help="Last 3 days' delivered shares vs the prior 20-day average"),
+                         "price_chg_3d_%": st.column_config.NumberColumn("Price 3d %", format="%+.2f"),
+                         "oi_signal": "F&O open interest",
+                         "oi_chg_3d_%": st.column_config.NumberColumn("OI 3d %", format="%+.1f"),
+                         "score": st.column_config.ProgressColumn("Total score", min_value=0, max_value=100, format="%.0f"),
+                     })
+    with st.expander("How the smart-money score works"):
+        st.markdown(f"""
+* **Delivery (−6 to +8)**: compares delivered shares over the last 3 days with the prior 20-day average.
+  * Price up with delivery 1.5x normal or more: **+8**. 1.2x or more: **+5**. Above normal: **+2**.
+  * Price down with heavy delivery means distribution: **−3 to −6**.
+* **Futures open interest, 3 sessions (−6 to +6)**:
+  * Long build-up (price ↑, OI ↑): **+6**
+  * Short covering (price ↑, OI ↓): **+3**
+  * Long unwinding (price ↓, OI ↓): **−3**
+  * Short build-up (price ↓, OI ↑): **−6**
+* The two are added together, capped at ±{14}, and added to the technical score when the sidebar switch is on.
+* **Institutional regime**: combines the FII index-futures long % (direction over 5 days, and where it sits in its own
+  60-session range) with recent FII and DII net cash flows. It sets a position-size suggestion; it doesn't change stock scores.
+* Use the **Backtest** tab's comparison to check whether these points actually improve the picks.
+""")
+    st.markdown("**Data sources**")
+    st.dataframe(pd.DataFrame({"Source": list(stat.keys()), "Status": list(stat.values())}), hide_index=True,
+                 width="stretch")
+
+
 # ------------------------------------------------------------------ header
-c1, c2, c3, c4 = st.columns(4)
+c1, c2, c3, c5, c4 = st.columns(5)
+c5.metric("Institutions", (res.get("smart") or {}).get("regime", {}).get("label", "-"))
 c1.metric(f"{config.BENCHMARK_NAME[res['exchange']]}", f"{regime.get('index_close', float('nan')):,.0f}",
           f"{100 * regime.get('index_chg', 0):+.2f}%")
 c2.metric("Market regime", regime["label"])
@@ -83,26 +384,32 @@ c3.metric("Breadth (> 50-DMA)", f"{regime['breadth']:.0f}%")
 c4.metric("Data as of", str(as_of))
 st.caption(f"Universe: {res['universe_source']} · Corporate actions: {res['events_source']} · "
            f"Trades & picks saved to: {storage.label()}")
+st.caption("💹 " + price_note)
 if regime["label"] == "Bearish":
     st.error("Market regime is bearish - long setups fail more often. Consider half position sizes or staying in cash.")
 elif regime["label"] == "Choppy":
     st.info("Market is choppy - be selective, take partial profits early. " + regime.get("detail", ""))
 
-tabs = st.tabs(["🏆 Top picks", "📊 All 100 stocks", "📈 Charts", "📰 News & corporate actions",
-                "📒 Trade tracker", "🧪 Backtest", "ℹ️ How it works"])
+TAB_NAMES = ["🏆 Top picks", "📊 All 100 stocks", "🏭 Sectors", "🏦 Smart money", "📈 Charts",
+             "📰 News & corporate actions", "📒 Trade tracker", "🧪 Backtest", "ℹ️ How it works"]
+T = dict(zip(["picks", "universe", "sectors", "smart", "charts", "news", "tracker", "backtest", "help"],
+             st.tabs(TAB_NAMES)))
 
 # ------------------------------------------------------------------ TAB 1: top picks
-with tabs[0]:
+with T['picks']:
     st.subheader(f"Top {len(picks)} for the next session")
     if picks.empty:
         st.warning("No stock passed the minimum score and filters today. Lower the minimum score or stay in cash.")
     else:
-        show = ["rank", "symbol", "company", "sector", "close", "score", "setup", "entry_trigger", "entry_zone",
-                "stop", "t1", "t2", "qty", "risk_rs", "entry_window", "exit_window", "news_sentiment", "events"]
-        show = [c for c in show if c in picks.columns]
+        live_picks = with_live(picks)
+        show = ["rank", "symbol", "nse", "company", "cmp", "day_chg_%", "vs_plan", "score", "smart_money",
+                "smart_signal", "setup", "entry_trigger",
+                "entry_zone", "stop", "t1", "t2", "qty", "risk_rs", "entry_window", "exit_window", "news_sentiment",
+                "events", "sector_index", "sector_trend", "close"]
+        show = [c for c in show if c in live_picks.columns]
         st.dataframe(
-            picks[show], hide_index=True, width="stretch",
-            column_config={
+            live_picks[show], hide_index=True, width="stretch",
+            column_config={**LIVE_COLS,
                 "score": st.column_config.ProgressColumn("Score", min_value=0, max_value=100, format="%.0f"),
                 "entry_trigger": st.column_config.NumberColumn("Buy above", format="₹%.2f"),
                 "entry_zone": "Entry zone (don't chase above)",
@@ -148,26 +455,38 @@ with tabs[0]:
                     st.caption(r.get("orb", ""))
 
 # ------------------------------------------------------------------ TAB 2: universe
-with tabs[1]:
+with T['universe']:
     st.subheader("Full universe ranked by score")
-    cols = ["symbol", "company", "sector", "close", "chg_%", "score", "trend", "momentum", "rel_strength",
+    cols = ["symbol", "nse", "company", "sector_index", "sector_trend", "cmp", "day_chg_%", "close", "score", "trend", "momentum", "rel_strength",
             "breakout", "volume", "strength", "penalty", "rsi", "adx", "vol_ratio", "atr_%", "traded_value_cr",
             "setup", "events"]
-    st.dataframe(ranked[cols], hide_index=True, width="stretch", height=600,
-                 column_config={"score": st.column_config.ProgressColumn("Score", min_value=0, max_value=100,
+    st.dataframe(with_live(ranked)[cols], hide_index=True, width="stretch", height=600,
+                 column_config={**LIVE_COLS, "score": st.column_config.ProgressColumn("Score", min_value=0, max_value=100,
                                                                          format="%.0f"),
                                 "traded_value_cr": st.column_config.NumberColumn("Avg value ₹cr", format="%.0f")})
     st.markdown("**Weakest 10 (avoid / exit longs)**")
-    st.dataframe(ranked.tail(10)[["symbol", "company", "close", "chg_%", "score", "rsi", "trend"]][::-1],
-                 hide_index=True, width="stretch")
+    st.dataframe(with_live(ranked.tail(10))[["symbol", "nse", "company", "cmp", "day_chg_%", "score", "rsi",
+                                             "trend"]][::-1], hide_index=True, width="stretch",
+                 column_config=LIVE_COLS)
 
 # ------------------------------------------------------------------ TAB 3: charts
-with tabs[2]:
+with T["sectors"]:
+    render_sectors()
+
+with T["smart"]:
+    render_smart()
+
+with T['charts']:
     syms = list(ranked["symbol"])
     default = picks["symbol"].iloc[0] if not picks.empty else syms[0]
     sym = st.selectbox("Stock", syms, index=syms.index(default))
     f = res["feats"][sym].tail(250)
     row = ranked.set_index("symbol").loc[sym]
+    k1, k2, k3 = st.columns([1, 1, 1])
+    k1.metric("CMP", f"₹{q['cmp'].get(sym, row['close']):,.2f}",
+              f"{q['day_chg_pct'].get(sym, 0):+.2f}% today" if sym in q.index else None)
+    k2.metric("Buy above / Stop", f"₹{row['entry_trigger']:,.2f}", f"stop ₹{row['stop']:,.2f}", delta_color="off")
+    k3.link_button(f"Open {sym} on NSE ↗", nse_quote_url(sym), width="stretch")
 
     fig = make_subplots(rows=3, cols=1, shared_xaxes=True, row_heights=[0.6, 0.2, 0.2], vertical_spacing=0.03)
     fig.add_trace(go.Candlestick(x=f.index, open=f["open"], high=f["high"], low=f["low"], close=f["close"],
@@ -226,7 +545,7 @@ with tabs[2]:
             st.markdown(f"**Exit:** {adv['exit_note']}")
 
 # ------------------------------------------------------------------ TAB 4: news & corporate actions
-with tabs[3]:
+with T['news']:
     left, right = st.columns([3, 2])
     with left:
         nsym = st.selectbox("News for", list(ranked["symbol"]), key="newsym",
@@ -268,6 +587,7 @@ def render_tracker():
         st.error(str(e))
         return
     last_px = {s: float(f["close"].iloc[-1]) for s, f in res["feats"].items()}
+    last_px.update({s: float(v) for s, v in q["cmp"].items() if pd.notna(v)})
     edited = st.data_editor(trades, num_rows="dynamic", width="stretch", hide_index=True,
                             column_config={"status": st.column_config.SelectboxColumn(
                                 options=["Planned", "Open", "Closed", "Cancelled"])})
@@ -280,8 +600,11 @@ def render_tracker():
     live = tracker.live_status(edited, last_px)
     if not live.empty:
         st.markdown("**Live status vs plan**")
-        st.dataframe(live[["symbol", "status", "qty", "entry", "stop", "t1", "t2", "ltp", "pnl_rs", "pnl_%",
-                           "action"]], hide_index=True, width="stretch")
+        live["nse"] = live["symbol"].map(lambda s: nse_quote_url(s) if isinstance(s, str) and s else None)
+        st.dataframe(live[["symbol", "nse", "status", "qty", "entry", "stop", "t1", "t2", "ltp", "pnl_rs", "pnl_%",
+                           "action"]], hide_index=True, width="stretch",
+                     column_config={"nse": LIVE_COLS["nse"],
+                                    "ltp": st.column_config.NumberColumn("CMP ₹", format="%.2f")})
         booked = live[live["status"].isin(["Open", "Closed"])]
         st.metric("Total P&L (open + closed)", f"₹{booked['pnl_rs'].sum():,.0f}")
 
@@ -309,11 +632,11 @@ def render_tracker():
     st.dataframe(ev_p, hide_index=True, width="stretch")
 
 
-with tabs[4]:
+with T['tracker']:
     render_tracker()
 
 # ------------------------------------------------------------------ TAB 6: backtest
-with tabs[5]:
+with T['backtest']:
     st.subheader("Backtest the daily top-N rule")
     st.caption("Tests the technical engine on the last N trading days of the current universe "
                "(news/events not included). Includes ~0.15% round-trip costs. "
@@ -340,6 +663,41 @@ with tabs[5]:
                        f"so total ≈ ₹{stats['total_r'] * capital * risk_pct / 100:,.0f} before taxes.")
             st.dataframe(tr, hide_index=True, width="stretch")
 
+    st.divider()
+    st.markdown("#### Does smart money improve the picks?")
+    st.caption("Downloads delivery and open-interest history from NSE for the chosen number of sessions, then runs "
+               "the same backtest twice over the same days: technical score only vs technical + smart-money points. "
+               "The first run downloads one file per day per source, so it can take a minute or two.")
+    sm_days = st.slider("Sessions of smart-money history", 40, 250, 120, 10)
+    if st.button("⚖️ Compare with vs without smart money"):
+        from trader import smartmoney
+        bar = st.progress(0.0, text="Downloading NSE history…")
+        fields, oi = smartmoney.load_panels(list(ranked["symbol"]), n_days=sm_days,
+                                            progress=lambda f: bar.progress(min(1.0, f), text="Downloading NSE history…"))
+        bar.empty()
+        pts_hist, _ = smartmoney.compute_signals(fields, oi)
+        cmp_res = backtest.compare_smart(res["feats"], res["total"], pts_hist, top_n, min_score)
+        if cmp_res is None:
+            st.warning("Not enough smart-money history could be downloaded to compare (NSE may be blocking this server).")
+        else:
+            st.caption(f"Test window: {cmp_res['days']} sessions ({cmp_res['start']} to {cmp_res['end']}).")
+            rows = []
+            for lab, stt in [("Technical only", cmp_res["base"]), ("Technical + smart money", cmp_res["smart"])]:
+                rows.append({"Version": lab, "Trades": stt.get("trades", 0),
+                             "Win rate": f"{stt.get('win_rate', float('nan')):.0%}" if stt.get("trades") else "-",
+                             "Expectancy (R)": round(stt.get("expectancy_r", float("nan")), 2) if stt.get("trades") else None,
+                             "Total R": round(stt.get("total_r", 0), 1),
+                             "Profit factor": round(stt.get("profit_factor", float("nan")), 2) if stt.get("trades") else None,
+                             "Max drawdown (R)": round(stt.get("max_drawdown_r", float("nan")), 1) if stt.get("trades") else None})
+            st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch")
+            b, sm_ = cmp_res["base"], cmp_res["smart"]
+            if b.get("trades") and sm_.get("trades"):
+                better = sm_["expectancy_r"] - b["expectancy_r"]
+                st.info(f"Smart money changed expectancy by **{better:+.2f} R per trade**. "
+                        + ("Positive: keep it on. " if better > 0.05 else "Negative: consider switching it off. "
+                           if better < -0.05 else "Roughly neutral. ")
+                        + "Small samples are noisy, so re-check over longer windows.")
+
 # ------------------------------------------------------------------ TAB 7: how it works
-with tabs[6]:
+with T['help']:
     st.markdown(open(config.ROOT / "METHOD.md", encoding="utf-8").read())

@@ -111,3 +111,22 @@ def run_backtest(feats: dict, total: pd.DataFrame, top_n: int = 10, min_score: f
         "profit_factor": float(r[r > 0].sum() / -r[r < 0].sum()) if (r < 0).any() else np.nan,
     }
     return tr, stats
+
+
+def compare_smart(feats: dict, total: pd.DataFrame, smart_pts: pd.DataFrame, top_n: int = 10,
+                  min_score: float = config.DEFAULT_MIN_SCORE, warmup: int = 23) -> dict | None:
+    """Same backtest twice over the days where smart-money history exists: without and with smart points."""
+    if smart_pts is None or smart_pts.empty or total.empty:
+        return None
+    common = total.index.intersection(smart_pts.index)
+    if len(common) <= warmup + 10:
+        return None
+    usable = common[warmup:]
+    lookback = int((total.index >= usable[0]).sum()) - 1
+    if lookback < 10:
+        return None
+    add = smart_pts.reindex(index=total.index, columns=total.columns).fillna(0)
+    total_s = (total + add).clip(lower=0, upper=100)
+    _, base = run_backtest(feats, total, top_n, min_score, lookback)
+    _, smart = run_backtest(feats, total_s, top_n, min_score, lookback)
+    return {"base": base, "smart": smart, "days": lookback, "start": usable[0].date(), "end": total.index[-2].date()}

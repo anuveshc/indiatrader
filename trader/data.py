@@ -24,8 +24,8 @@ def demo_mode() -> bool:
 
 
 def yahoo_ticker(symbol: str, exchange: str) -> str:
-    if symbol.startswith("^"):
-        return symbol
+    if symbol.startswith("^") or symbol.endswith((".NS", ".BO")):
+        return symbol          # indices and already-suffixed tickers pass through
     return f"{symbol}{config.EXCHANGE_SUFFIX[exchange]}"
 
 
@@ -169,3 +169,88 @@ def synthetic_intraday(symbol: str, days: int = 40) -> pd.DataFrame:
             price = c
     df = pd.DataFrame(rows, columns=["ts", "open", "high", "low", "close", "volume"]).set_index("ts")
     return df
+
+
+# ---------------------------------------------------------------- live quotes (CMP)
+def nse_quote_url(symbol: str) -> str:
+    from urllib.parse import quote
+    return f"https://www.nseindia.com/get-quotes/equity?symbol={quote(symbol, safe='')}"
+
+
+def market_is_open(now: pd.Timestamp | None = None) -> bool:
+    now = now or pd.Timestamp.now(tz=IST)
+    t = now.strftime("%H:%M")
+    return now.weekday() < 5 and config.MARKET_OPEN <= t < config.MARKET_CLOSE
+
+
+def split_partial_session(daily: dict[str, pd.DataFrame]) -> dict[str, pd.DataFrame]:
+    """During market hours Yahoo's last daily bar is today's unfinished candle. Drop it so scores and
+    trade plans are always based on the last COMPLETED session (they don't drift during the day)."""
+    now = pd.Timestamp.now(tz=IST)
+    if not market_is_open(now) or demo_mode():
+        return daily
+    today = pd.Timestamp(now.date())
+    return {s: (d.iloc[:-1] if len(d) and d.index[-1].normalize() == today else d) for s, d in daily.items()}
+
+
+def fetch_quotes(symbols: list[str], exchange: str = "NSE", ttl_sec: int = 60) -> pd.DataFrame:
+    """Latest traded price per symbol (Yahoo, ~15 min delayed for NSE/BSE).
+    Returns DataFrame[symbol, cmp, prev_close, day_chg_pct, quote_time]."""
+    cols = ["symbol", "cmp", "prev_close", "day_chg_pct", "quote_time"]
+    if not symbols:
+        return pd.DataFrame(columns=cols)
+    if demo_mode():
+        rows = []
+        for s in symbols:
+            d = synthetic_daily(s)
+            prev = float(d["close"].iloc[-1])
+            jitter = np.random.default_rng(_seed(s) + int(time.time() // 60)).normal(0, 0.006)
+            cmp_ = prev * (1 + jitter)
+            rows.append((s, round(cmp_, 2), round(prev, 2), round(100 * (cmp_ / prev - 1), 2),
+                         pd.Timestamp.now(tz=IST).strftime("%H:%M")))
+        return pd.DataFrame(rows, columns=cols)
+
+    key = f"quotes|{exchange}|{','.join(sorted(symbols))}"
+    cached = _cache_get(key, ttl_sec / 60)
+    if cached is not None:
+        return cached
+    import yfinance as yf
+    tickers = {yahoo_ticker(s, exchange): s for s in symbols}
+    rows = []
+    tlist = list(tickers)
+    for i in range(0, len(tlist), 100):
+        batch = tlist[i:i + 100]
+        try:
+            # 5 days of daily bars give the previous close; 1-minute bars give the latest price
+            daily = yf.download(batch, period="5d", interval="1d", group_by="ticker", auto_adjust=False,
+                                threads=True, progress=False)
+            intra = yf.download(batch, period="1d", interval="1m", group_by="ticker", auto_adjust=False,
+                                threads=True, progress=False, prepost=False)
+        except Exception as e:
+            log.warning("Quote download failed: %s", e)
+            continue
+        today = pd.Timestamp.now(tz=IST).normalize().tz_localize(None)
+        for t in batch:
+            try:
+                d = _clean(daily[t] if isinstance(daily.columns, pd.MultiIndex) else daily)
+                m = _clean(intra[t] if isinstance(intra.columns, pd.MultiIndex) else intra)
+                if d.empty:
+                    continue
+                d.index = pd.to_datetime(d.index).tz_localize(None).normalize()
+                if not m.empty:
+                    last_ts = pd.to_datetime(m.index[-1])
+                    last_ts = last_ts.tz_localize("UTC") if last_ts.tzinfo is None else last_ts
+                    cmp_, qt = float(m["close"].iloc[-1]), last_ts.tz_convert(IST)
+                else:
+                    cmp_, qt = float(d["close"].iloc[-1]), pd.Timestamp(d.index[-1]).tz_localize(IST)
+                # previous close = last completed session before the price's own date
+                prior = d[d.index < pd.Timestamp(qt.date())]
+                prev = float(prior["close"].iloc[-1]) if len(prior) else float(d["close"].iloc[-1])
+                rows.append((tickers[t], round(cmp_, 2), round(prev, 2), round(100 * (cmp_ / prev - 1), 2),
+                             qt.strftime("%d %b %H:%M") if qt.normalize().tz_localize(None) != today
+                             else qt.strftime("%H:%M")))
+            except Exception as e:
+                log.warning("Quote parse failed %s: %s", t, e)
+    out = pd.DataFrame(rows, columns=cols)
+    _cache_put(key, out)
+    return out
