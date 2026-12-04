@@ -194,9 +194,12 @@ def render_sectors():
                                   text=[[f"{v:+.1f}" if pd.notna(v) else "" for v in row] for row in r.values],
                                   texttemplate="%{text}", hovertemplate="%{y} %{x}: %{customdata:+.2f}%<extra></extra>",
                                   showscale=False))
-        hm.update_layout(height=40 + 26 * len(r), margin=dict(l=10, r=10, t=10, b=10),
-                         yaxis=dict(autorange="reversed"), xaxis=dict(side="top"))
-        st.plotly_chart(hm, width="stretch")
+        hm.update_layout(height=40 + 26 * len(r), margin=dict(l=10, r=10, t=10, b=10), dragmode=False,
+                         yaxis=dict(autorange="reversed", fixedrange=True),
+                         xaxis=dict(side="top", fixedrange=True))
+        # locked: no accidental zoom/pinch; hover/tap still shows the exact value
+        st.plotly_chart(hm, width="stretch", config={"displayModeBar": False, "scrollZoom": False,
+                                                      "doubleClick": False})
     with right:
         st.markdown("**Sector rotation vs NIFTY 50 (last ~6 weeks)**")
         fr = go.Figure()
@@ -229,7 +232,17 @@ def render_sectors():
         fr.update_layout(height=40 + 26 * len(t), margin=dict(l=10, r=10, t=10, b=10),
                          xaxis=dict(title="Relative strength (100 = same as NIFTY)", range=[x0, x1], zeroline=False),
                          yaxis=dict(title="Momentum of relative strength", range=[y0, y1], zeroline=False))
-        st.plotly_chart(fr, width="stretch")
+        if "rrg_ver" not in st.session_state:
+            st.session_state.rrg_ver = 0
+        st.plotly_chart(fr, width="stretch", key=f"rrg_{st.session_state.rrg_ver}",
+                        config={"displayModeBar": True, "displaylogo": False, "scrollZoom": False,
+                                "doubleClick": "reset",
+                                "modeBarButtonsToRemove": ["select2d", "lasso2d", "autoScale2d", "toImage"]})
+        if st.button("↺ Reset chart to normal size", key="rrg_reset"):
+            st.session_state.rrg_ver += 1
+            st.rerun()
+        st.caption("Drag on the chart to zoom into a crowded area. Double-click (double-tap on phone) or use the "
+                   "reset button to go back to the normal view.")
 
     st.markdown("#### Drill into a sector")
     choice = st.selectbox("Sector", t["sector"].tolist(), key="sector_pick")
