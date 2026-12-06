@@ -45,3 +45,19 @@ t = [x for x in at.toggle if x.label.startswith("Add smart-money")][0]
 t.set_value(False)
 [b for b in at.button if "Run / refresh" in b.label][0].click(); at.run(); assert not at.exception, at.exception
 print("SMART OK")
+for b in at.button:
+    if "Reset chart" in b.label:
+        b.click(); at.run(); assert not at.exception, at.exception
+print("RESET OK")
+# AI engine
+eng = [x for x in at.selectbox if x.label == "Scoring engine"][0]
+for choice in ["AI model", "Blend"]:
+    eng.select(choice)
+    [b for b in at.button if "Run / refresh" in b.label][0].click(); at.run(timeout=600)
+    assert not at.exception, at.exception
+    print(choice, "caption:", [c.value for c in at.caption if c.value.startswith("Ranked by")][:1])
+for b in at.button:
+    if "walk-forward validation" in b.label:
+        b.click(); at.run(timeout=900); assert not at.exception, at.exception
+print("validation table:", [d.value.to_dict("records") for d in at.dataframe if "Engine" in d.value.columns][:1])
+print("AI OK")

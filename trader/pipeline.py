@@ -35,7 +35,8 @@ def load_universe(choice: str, exchange: str, custom_text: str = "") -> tuple[pd
 def run(exchange: str = "NSE", universe_choice: str = "NIFTY 100", custom_text: str = "",
         capital: float = 500000, risk_pct: float = 1.0, min_score: float = config.DEFAULT_MIN_SCORE,
         top_n: int = 10, with_news: bool = True, with_events: bool = True, with_timing: bool = True,
-        with_sectors: bool = True, with_smart: bool = True, include_smart: bool = True, progress=None) -> dict:
+        with_sectors: bool = True, with_smart: bool = True, include_smart: bool = True,
+        engine: str = "Classic rules", progress=None) -> dict:
     def step(msg, frac):
         if progress:
             progress(msg, frac)
@@ -92,7 +93,29 @@ def run(exchange: str = "NSE", universe_choice: str = "NIFTY 100", custom_text: 
         smart["regime"] = smartmoney.smart_regime(smart["participant"], smart["flows"])
         smart["status"] = smartmoney.status()
     smart_tbl = smart["table"] if not smart["table"].empty else None
-    ranked = rank_today(feats, pts, total, universe, capital, risk_pct, sentiment, flags, smart_tbl, include_smart)
+
+    ai_live, base_override, ai_err = None, None, None
+    if engine in ("AI model", "Blend"):
+        step("Training the AI model on 5 years of history (first run of the day takes ~1 minute)", 0.835)
+        try:
+            from . import ml
+            d5 = split_partial_session(fetch_daily(syms + [bench_sym], exchange, period="5y", ttl_min=60 * 6))
+            b5 = d5.pop(bench_sym, None)
+            ai_live = ml.train_live(d5, b5, universe)
+            classic_last = total.iloc[-1]
+            if engine == "AI model":
+                base_override = ai_live["pred"]["ai_score"].to_dict()
+            else:
+                ai_raw = ai_live["pred"]["pred_r"].rank(pct=True) * 100
+                base_override = {s_: 0.5 * float(classic_last.get(s_, 0)) + 0.5 * float(ai_raw.get(s_, 0))
+                                 for s_ in classic_last.index}
+        except Exception as e:     # never let the AI engine break the app
+            log.exception("AI engine failed")
+            ai_err = f"AI engine unavailable ({type(e).__name__}: {e}). Showing Classic rules instead."
+            ai_live, base_override = None, None
+    ai_pred = ai_live["pred"] if ai_live else None
+    ranked = rank_today(feats, pts, total, universe, capital, risk_pct, sentiment, flags, smart_tbl, include_smart,
+                        base_override, ai_pred)
     ranked["sector_index"] = [map_stock_to_sector(r.symbol, r.company, r.sector) for r in ranked.itertuples()]
 
     sectors = {"table": pd.DataFrame(), "rrg": {}, "returns": pd.DataFrame(), "used": {}, "hist": {}}
@@ -132,7 +155,10 @@ def run(exchange: str = "NSE", universe_choice: str = "NIFTY 100", custom_text: 
     return {"universe": universe, "universe_source": usrc, "daily": daily, "bench": bench, "feats": feats,
             "pts": pts, "total": total, "ranked": ranked, "picks": picks, "regime": regime,
             "events": events, "events_source": esrc, "news": news, "timing": timing, "exchange": exchange,
-            "sectors": sectors, "smart": smart, "include_smart": include_smart}
+            "sectors": sectors, "smart": smart, "include_smart": include_smart,
+            "engine": engine if (base_override is not None or engine == "Classic rules") else "Classic rules",
+            "ai_live": ai_live, "ai_error": ai_err, "universe_df": universe,
+            "daily5_key": (tuple(syms), exchange)}
 
 
 FLOW_COLS = ["date", "fii_net", "dii_net"]

@@ -10,6 +10,7 @@ A personal trading dashboard for the Indian markets (NSE / BSE). It covers:
 * the **best entry and exit time of day** for each pick, based on when that stock has actually made its daily low and high over the last ~60 sessions
 * a **sector analysis** tab built on NSE's sectoral indices (returns, rotation, breadth)
 * a **smart money** tab: delivery %, futures open-interest build-up, FII positioning and FII/DII flows. These can feed into the score, and the backtest can compare the score with and without them
+* an **AI scoring engine**: a gradient-boosted model trained on 5 years of this app's own trade outcomes, validated walk-forward against the classic rules (choose Classic / AI / Blend in the sidebar)
 * a **trade tracker** for the trades you take, a log of **how past picks performed**, and a **backtest**
 
 ## Run it online (phone + laptop, nothing to install)

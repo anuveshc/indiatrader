@@ -22,7 +22,7 @@ def simulate_trade(df: pd.DataFrame, signal_idx: int, plan: dict, max_hold: int 
         return {"status": "Pending (next session)"}
     trig, stop0, t1, t2 = plan["entry_trigger"], plan["stop"], plan["t1"], plan["t2"]
     risk = trig - stop0
-    zone_hi = trig + config.MAX_CHASE_ATR * (risk / config.ATR_STOP_MULT)
+    zone_hi = plan.get("zone_high") or trig + config.MAX_CHASE_ATR * (risk / config.ATR_STOP_MULT)
     d1 = df.iloc[signal_idx + 1]
     if d1["high"] < trig:
         return {"status": "Not triggered", "entry_date": df.index[signal_idx + 1]}

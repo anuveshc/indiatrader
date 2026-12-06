@@ -152,7 +152,8 @@ def market_regime(bench: pd.DataFrame | None, feats: dict[str, pd.DataFrame]) ->
 
 def rank_today(feats, pts, total, universe: pd.DataFrame, capital: float, risk_pct: float,
                sentiment: dict[str, float] | None = None, flags: dict[str, list[str]] | None = None,
-               smart: pd.DataFrame | None = None, include_smart: bool = True) -> pd.DataFrame:
+               smart: pd.DataFrame | None = None, include_smart: bool = True,
+               base_override: dict[str, float] | None = None, ai: pd.DataFrame | None = None) -> pd.DataFrame:
     """Latest-day ranking table for the whole universe."""
     meta = universe.set_index("symbol")
     rows = []
@@ -160,7 +161,8 @@ def rank_today(feats, pts, total, universe: pd.DataFrame, capital: float, risk_p
         fr, pr = f.iloc[-1], pts[s].iloc[-1]
         if pd.isna(fr["atr"]) or fr["atr"] <= 0:
             continue
-        score = float(total[s].iloc[-1])
+        classic = float(total[s].iloc[-1])
+        score = float(base_override.get(s, 0.0)) if base_override is not None else classic
         sent = (sentiment or {}).get(s, 0.0)
         fl = (flags or {}).get(s, [])
         adj = 5 * sent - (5 if any("Results" in x for x in fl) else 0)
@@ -179,6 +181,9 @@ def rank_today(feats, pts, total, universe: pd.DataFrame, capital: float, risk_p
             "chg_%": round(100 * f["close"].pct_change().iloc[-1], 2),
             "score": round(min(100, max(0, score + adj)), 1),
             "tech_score": round(score, 1),
+            "classic_score": round(classic, 1),
+            "ai_expected_r": round(float(ai.at[s, "pred_r"]), 2) if ai is not None and s in ai.index else np.nan,
+            "ai_win_prob": round(100 * float(ai.at[s, "p_win"]), 0) if ai is not None and s in ai.index else np.nan,
             "news_sentiment": round(sent, 2),
             "events": "; ".join(fl),
             "rsi": round(fr["rsi"], 1),
@@ -191,14 +196,24 @@ def rank_today(feats, pts, total, universe: pd.DataFrame, capital: float, risk_p
             **plan,
             "smart_money": sm_pts,
             "smart_signal": sm_sig,
-            "why": reasons(fr, pr) + ([f"Smart money: {sm_sig}"] if sm_sig not in ("-", "No clear institutional footprint")
-                                      else []),
+            "why": (_ai_reason(ai, s) if base_override is not None else []) + reasons(fr, pr)
+                   + ([f"Smart money: {sm_sig}"] if sm_sig not in ("-", "No clear institutional footprint") else []),
             "as_of": f.index[-1].date(),
         })
     df = pd.DataFrame(rows)
     if df.empty:
         return df
     return df.sort_values("score", ascending=False).reset_index(drop=True)
+
+
+def _ai_reason(ai, s) -> list[str]:
+    if ai is None or s not in ai.index:
+        return []
+    r = ai.loc[s]
+    txt = f"AI model: expected {r['pred_r']:+.2f}R per trade, {100 * r['p_win']:.0f}% win probability"
+    if r.get("ai_drivers"):
+        txt += " - driven by " + "; ".join(r["ai_drivers"])
+    return [txt]
 
 
 def pick_top(ranked: pd.DataFrame, n: int = 10, min_score: float = config.DEFAULT_MIN_SCORE,

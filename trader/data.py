@@ -60,7 +60,8 @@ def fetch_daily(symbols: list[str], exchange: str = "NSE", period: str = "2y",
                 ttl_min: int = config.CACHE_TTL_MIN) -> dict[str, pd.DataFrame]:
     """Returns {symbol: OHLCV DataFrame indexed by date}. Benchmark symbols like ^NSEI pass through."""
     if demo_mode():
-        return {s: synthetic_daily(s) for s in symbols}
+        n = {"3mo": 70, "1y": 260, "2y": 500, "5y": 1250}.get(period, 500)
+        return {s: synthetic_daily(s, n) for s in symbols}
 
     key = f"daily|{exchange}|{period}|{','.join(sorted(symbols))}"
     cached = _cache_get(key, ttl_min)

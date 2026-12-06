@@ -10,9 +10,10 @@ import plotly.graph_objects as go
 import streamlit as st
 from plotly.subplots import make_subplots
 
-from trader import backtest, config, storage, tracker
+from trader import backtest, config, ml, storage, tracker
 from trader.storage import StorageError
-from trader.data import demo_mode, fetch_intraday, fetch_quotes, market_is_open, nse_quote_url
+from trader.data import (demo_mode, fetch_daily, fetch_intraday, fetch_quotes, market_is_open, nse_quote_url,
+                         split_partial_session)
 from trader.indicators import vwap_intraday
 from trader.news import fetch_news, market_news
 from trader.pipeline import run
@@ -35,6 +36,9 @@ with st.sidebar:
     capital = st.number_input("Trading capital (₹)", 10000, 100_000_000, 500_000, step=50_000)
     risk_pct = st.slider("Risk per trade (% of capital)", 0.25, 3.0, 1.0, 0.25,
                          help="Position size is set so that hitting the stop loses this much.")
+    engine = st.selectbox("Scoring engine", ["Classic rules", "AI model", "Blend"],
+                          help="Classic: hand-written trend/momentum rules. AI: gradient-boosted model trained on 5 years "
+                               "of this app's own trade outcomes. Blend: average of both. Compare them in the 🤖 AI model tab.")
     min_score = st.slider("Minimum score for a pick", 30, 90, config.DEFAULT_MIN_SCORE)
     top_n = st.slider("Number of picks", 5, 20, 10)
     with_news = st.toggle("Include news sentiment", True)
@@ -58,19 +62,26 @@ def _progress_cb(bar):
     return cb
 
 
+# Fixed slots: the page must have the same layout on every rerun, otherwise Streamlit treats the tabs as
+# new and jumps back to the first tab after a click inside another tab.
+progress_slot = st.empty()
+notice_slot = st.empty()
 if go_btn or "res" not in st.session_state:
-    bar = st.progress(0.0, text="Starting…")
+    bar = progress_slot.progress(0.0, text="Starting…")
     st.session_state.res = run(exchange, universe_choice, custom, capital, risk_pct, min_score, top_n,
                                with_news, with_events, with_timing, with_smart=with_smart,
-                               include_smart=include_smart and with_smart, progress=_progress_cb(bar))
-    bar.empty()
+                               include_smart=include_smart and with_smart, engine=engine,
+                               progress=_progress_cb(bar))
+    progress_slot.empty()
     r0 = st.session_state.res
     if "picks" in r0 and not r0["picks"].empty:
         try:
             r0["picks_saved"] = tracker.save_picks(r0["picks"], exchange)
         except StorageError as e:
             r0["picks_saved"] = False
-            st.warning(f"Today's picks were not saved: {e}")
+            r0["picks_save_error"] = str(e)
+if st.session_state.res.get("picks_save_error"):
+    notice_slot.warning(f"Today's picks were not saved: {st.session_state.res['picks_save_error']}")
 
 res = st.session_state.res
 if "error" in res:
@@ -81,7 +92,7 @@ ranked, picks, regime = res["ranked"], res["picks"], res["regime"]
 as_of = ranked["as_of"].iloc[0]
 
 
-@st.cache_data(ttl=60, show_spinner="Fetching current prices…")
+@st.cache_data(ttl=60, show_spinner=False)
 def get_quotes(symbols: tuple, exch: str) -> pd.DataFrame:
     return fetch_quotes(list(symbols), exch)
 
@@ -115,6 +126,10 @@ def with_live(df: pd.DataFrame) -> pd.DataFrame:
 
 
 LIVE_COLS = {
+    "ai_expected_r": st.column_config.NumberColumn("AI exp. R", format="%+.2f",
+                                                   help="AI model's expected profit per trade, in units of risk"),
+    "ai_win_prob": st.column_config.NumberColumn("AI win %", format="%.0f%%"),
+    "classic_score": st.column_config.NumberColumn("Classic score", format="%.0f"),
     "smart_money": st.column_config.NumberColumn("Smart money", format="%+.0f",
                                                  help="Institutional footprint points (-14 to +14)"),
     "smart_signal": st.column_config.TextColumn("Institutional signal", width="large"),
@@ -387,6 +402,138 @@ def render_smart():
                  width="stretch")
 
 
+# ------------------------------------------------------------------ AI model tab
+ENGINE_COLORS = {"Classic rules": "#888888", "AI model": "#2563eb", "Blend": "#16a34a"}
+
+
+def render_ai():
+    st.subheader("🤖 AI scoring engine")
+    st.markdown(
+        "A gradient-boosted tree model learns from about **45 measurements per stock per day** (momentum, "
+        "volatility, volume, pullbacks, strength vs index and sector, market regime). It learns which setups "
+        "actually paid off under **this app's own trade plan**: buy above the trigger, ATR stop, T1/T2, "
+        "10-day time stop, after costs. It predicts **expected R per trade** and **win probability**.")
+    if res.get("ai_error"):
+        st.error(res["ai_error"])
+    live = res.get("ai_live")
+    eng = res.get("engine", "Classic rules")
+    c1, c2, c3 = st.columns(3)
+    c1.metric("Engine ranking today's picks", eng)
+    if live:
+        c2.metric("Training rows", f"{live['train_rows']:,}")
+        c3.metric("Trained on data up to", str(pd.Timestamp(live["train_end"]).date()))
+        imp = live.get("importance")
+        if imp is not None and len(imp):
+            st.markdown("**What the model relies on most** (drop in predictive power when the feature is scrambled)")
+            top = imp.head(15)[::-1]
+            labels = [ml.FEATURE_LABELS.get(c[:-3] if c.endswith("_rk") else c, c) + (" (rank)" if c.endswith("_rk") else "")
+                      for c in top.index]
+            fi = go.Figure(go.Bar(x=top.values, y=labels, orientation="h", marker_color="#2563eb"))
+            fi.update_layout(height=420, margin=dict(l=10, r=10, t=10, b=10), xaxis_title="importance",
+                             dragmode=False, xaxis=dict(fixedrange=True), yaxis=dict(fixedrange=True))
+            st.plotly_chart(fi, width="stretch", config={"displayModeBar": False})
+    else:
+        st.info("Choose **AI model** or **Blend** as the scoring engine in the sidebar and click Run / refresh to "
+                "score today's stocks with the model. You can run the validation below either way.")
+
+    st.divider()
+    st.markdown("#### Does it beat the classic rules? (walk-forward, out-of-sample)")
+    st.caption("The model is trained only on the past, predicts the next quarter, then retrains, over roughly the last "
+               "2 years. There is an 11-session gap between training and test data so future prices can't leak in. "
+               "All three engines are tested on exactly the same days with the same trade simulator and costs. "
+               "The first run downloads 5 years of prices and takes about 1-2 minutes.")
+    if st.button("▶️ Run walk-forward validation", type="primary"):
+        bar = st.progress(0.0, text="Building features and labels…")
+        syms, exch = res["daily5_key"]
+        d5 = split_partial_session(fetch_daily(list(syms) + [config.BENCHMARK[exch]], exch, period="5y",
+                                               ttl_min=60 * 6))
+        b5 = d5.pop(config.BENCHMARK[exch], None)
+        st.session_state.ai_val = ml.validate(d5, b5, res["universe_df"], top_n, min_score,
+                                              progress=lambda f: bar.progress(min(1.0, f), text="Training and testing…"))
+        bar.empty()
+    v = st.session_state.get("ai_val")
+    if not v:
+        return
+    if "error" in v:
+        st.warning(v["error"])
+        return
+    st.caption(f"Out-of-sample window: {pd.Timestamp(v['oos_start']).date()} to {pd.Timestamp(v['oos_end']).date()} · "
+               f"{v['retrains']} retrains · last model trained on {v['train_rows_last']:,} rows")
+    rows = []
+    for name, s_ in v["results"].items():
+        n = s_.get("trades", 0)
+        rows.append({"Engine": name, "Trades": n,
+                     "Win rate": f"{s_['win_rate']:.0%}" if n else "-",
+                     "Expectancy (R/trade)": round(s_["expectancy_r"], 3) if n else None,
+                     "Total R": round(s_.get("total_r", 0), 1),
+                     "Profit factor": round(s_["profit_factor"], 2) if n and pd.notna(s_.get("profit_factor")) else None,
+                     "Max drawdown (R)": round(s_["max_drawdown_r"], 1) if n else None})
+    tbl = pd.DataFrame(rows)
+    st.dataframe(tbl, hide_index=True, width="stretch")
+
+    ex = {r["Engine"]: r["Expectancy (R/trade)"] for r in rows if r["Expectancy (R/trade)"] is not None}
+    if ex and "Classic rules" in ex:
+        d = v["diag"]
+        ic, hit = d.get("ic_mean", 0.0), d.get("ic_hit", 0.0)
+        skill = ic >= 0.03 and hit >= 0.55
+        best_ai = max(["AI model", "Blend"], key=lambda k: ex.get(k, -9))
+        gain = ex.get(best_ai, -9) - ex["Classic rules"]
+        if skill and gain >= 0.03:
+            st.success(f"**{best_ai} beat the classic rules by {gain:+.3f} R per trade** over this window, and the model's "
+                       f"predictions lined up with real outcomes on {hit:.0%} of days (IC {ic:.3f}). "
+                       f"Reasonable evidence to use **{best_ai}**; keep re-checking monthly.")
+        elif gain >= 0.03:
+            st.info(f"{best_ai} did {gain:+.3f} R per trade better than the classic rules, but the model's day-to-day "
+                    f"predictions barely matched outcomes (IC {ic:.3f}), so the advantage may be luck. "
+                    "Not enough evidence to switch yet.")
+        elif skill:
+            st.info(f"The model ranks stocks somewhat better than chance (IC {ic:.3f}, right on {hit:.0%} of days), but "
+                    f"that **didn't turn into better trades than the classic rules** over this window "
+                    f"(best AI option {gain:+.3f} R per trade). Stick with **Classic rules** for now.")
+        else:
+            st.warning(f"No evidence the AI model adds value here: weak prediction signal (IC {ic:.3f}) and no gain over "
+                       f"the classic rules ({gain:+.3f} R per trade). Stick with **Classic rules**.")
+
+    left, right = st.columns(2)
+    with left:
+        st.markdown("**Cumulative R by engine (out-of-sample)**")
+        fe = go.Figure()
+        for name, tr in v["trades"].items():
+            if tr is None or tr.empty:
+                continue
+            cl = tr[tr["exit_date"].notna()].sort_values("exit_date")
+            eq = cl.set_index("exit_date")["r_multiple"].cumsum()
+            fe.add_trace(go.Scatter(x=eq.index, y=eq.values, name=name,
+                                    line=dict(color=ENGINE_COLORS.get(name, "#999"), width=2)))
+        fe.update_layout(height=340, margin=dict(l=10, r=10, t=10, b=10), yaxis_title="Cumulative R",
+                         legend=dict(orientation="h", y=1.12))
+        st.plotly_chart(fe, width="stretch")
+    with right:
+        st.markdown("**Does a higher prediction mean a better trade?**")
+        dec = v["diag"].get("deciles")
+        if dec is not None and len(dec):
+            colors = ["#dc2626" if m < 0 else "#16a34a" for m in dec["mean"]]
+            fd = go.Figure(go.Bar(x=[f"D{i}" for i in dec.index], y=dec["mean"], marker_color=colors,
+                                  customdata=dec["win_rate"] * 100,
+                                  hovertemplate="%{x}: avg %{y:+.3f} R, win %{customdata:.0f}%<extra></extra>"))
+            fd.update_layout(height=340, margin=dict(l=10, r=10, t=10, b=10), dragmode=False,
+                             xaxis=dict(title="Predicted-R decile (D1 = lowest, D10 = highest)", fixedrange=True),
+                             yaxis=dict(title="Actual avg R per trade", fixedrange=True))
+            st.plotly_chart(fd, width="stretch", config={"displayModeBar": False})
+            st.caption("If the model has real skill, the bars should rise from left to right. A flat or random pattern "
+                       "means it can't tell good setups from bad ones.")
+
+    with st.expander("Honest notes on this model"):
+        st.markdown("""
+* **Out-of-sample only.** Every result above comes from data the model had not been trained on at the time.
+* **Same costs, same rules.** About 0.15% round-trip costs are included, using the same stop, targets and time stop as the classic engine.
+* **Survivorship bias.** The test uses today's index members, which flatters all three engines slightly (it applies to each equally).
+* **Markets change.** Patterns that worked in the last two years can fade. The model retrains daily on the latest data, but re-run this validation every month or so. Switch back to *Classic rules* or *Blend* if the AI's edge disappears.
+* **Leakage check.** During development the same pipeline was run on pure random-walk prices. It correctly found no edge there, so a clearly positive result on real data isn't an artefact of future data leaking into training.
+* **Smart money and news are separate.** They are added on top of whichever engine you choose. The model itself learns only from prices and volumes, because only those have years of free history.
+""")
+
+
 # ------------------------------------------------------------------ header
 c1, c2, c3, c5, c4 = st.columns(5)
 c5.metric("Institutions", (res.get("smart") or {}).get("regime", {}).get("label", "-"))
@@ -403,23 +550,28 @@ if regime["label"] == "Bearish":
 elif regime["label"] == "Choppy":
     st.info("Market is choppy - be selective, take partial profits early. " + regime.get("detail", ""))
 
-TAB_NAMES = ["🏆 Top picks", "📊 All 100 stocks", "🏭 Sectors", "🏦 Smart money", "📈 Charts",
+TAB_NAMES = ["🏆 Top picks", "📊 All 100 stocks", "🏭 Sectors", "🏦 Smart money", "🤖 AI model", "📈 Charts",
              "📰 News & corporate actions", "📒 Trade tracker", "🧪 Backtest", "ℹ️ How it works"]
-T = dict(zip(["picks", "universe", "sectors", "smart", "charts", "news", "tracker", "backtest", "help"],
+T = dict(zip(["picks", "universe", "sectors", "smart", "ai", "charts", "news", "tracker", "backtest", "help"],
              st.tabs(TAB_NAMES)))
 
 # ------------------------------------------------------------------ TAB 1: top picks
 with T['picks']:
     st.subheader(f"Top {len(picks)} for the next session")
+    st.caption(f"Ranked by: **{res.get('engine', 'Classic rules')}**"
+               + (" · AI columns show the model's expected R and win probability" if res.get("ai_live") else ""))
+    if res.get("ai_error"):
+        st.warning(res["ai_error"])
     if picks.empty:
         st.warning("No stock passed the minimum score and filters today. Lower the minimum score or stay in cash.")
     else:
         live_picks = with_live(picks)
-        show = ["rank", "symbol", "nse", "company", "cmp", "day_chg_%", "vs_plan", "score", "smart_money",
+        show = ["rank", "symbol", "nse", "company", "cmp", "day_chg_%", "vs_plan", "score", "ai_expected_r",
+                "ai_win_prob", "classic_score", "smart_money",
                 "smart_signal", "setup", "entry_trigger",
                 "entry_zone", "stop", "t1", "t2", "qty", "risk_rs", "entry_window", "exit_window", "news_sentiment",
                 "events", "sector_index", "sector_trend", "close"]
-        show = [c for c in show if c in live_picks.columns]
+        show = [c for c in show if c in live_picks.columns and not live_picks[c].isna().all()]
         st.dataframe(
             live_picks[show], hide_index=True, width="stretch",
             column_config={**LIVE_COLS,
@@ -488,6 +640,9 @@ with T["sectors"]:
 
 with T["smart"]:
     render_smart()
+
+with T["ai"]:
+    render_ai()
 
 with T['charts']:
     syms = list(ranked["symbol"])

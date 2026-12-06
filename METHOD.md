@@ -97,3 +97,29 @@ Prices move when big institutions buy or sell. This tab tracks their footprints 
 **Is it working?** In the Backtest tab, **Compare with vs without smart money** runs the same backtest twice over the same days, and shows whether the smart-money points improved the expectancy per trade.
 
 **Data access.** The stock-level files come from NSE's archive server (nsearchives.nseindia.com). NSE's live FII/DII feed blocks most cloud servers. The **Data sources** table at the bottom of the tab shows what loaded. If something can't be reached, the app carries on without it.
+
+## AI scoring engine (🤖 AI model tab)
+
+You choose the engine in the sidebar: **Classic rules**, **AI model**, or **Blend** (the average of the two). News, events and smart-money points are added on top of whichever you pick.
+
+**What the model sees.** About 45 measurements per stock per day:
+* returns over 1 day to 1 year, and distance from the 52-week high and low
+* distance from the 20/50/200-day EMAs, EMA slope, RSI(14) and RSI(2), MACD, ADX and directional spread
+* Bollinger position and width, ATR %, realised volatility and volatility expansion
+* volume surges, opening gap, where the stock closed within the day's range, and up-days out of the last 10
+* strength vs the index (1 and 3 months) and vs sector peers, and liquidity rank
+* market regime: index trend, volatility and breadth
+* daily ranks of the key measures, so the model compares stocks with each other and not only against fixed levels
+
+**What it learns.** For every past stock-day, the app simulates **its own swing trade plan**: buy above the trigger, ATR stop, half off at T1, rest at T2, 10-day time stop, costs included. The result in R is the target. Two gradient-boosted tree models learn to predict **expected R** and **win probability**.
+
+**How it's tested (walk-forward).** Train on the past, predict the next quarter, retrain, repeat, over about the last 2 years.
+* Training data always stops 11 sessions before each test block, because each outcome needs those days to play out. This prevents future prices leaking into training.
+* The classic rules and the Blend are tested on the same days with the same simulator.
+* The **decile chart** shows whether higher predictions really led to better trades.
+
+**Leakage check.** During development, the same pipeline was run on pure random-walk prices. It correctly found no edge (IC 0.012 ± 0.010; flat deciles).
+
+**Live use.** When AI or Blend is selected, the model is retrained on all available history (minus the last 11 sessions, whose outcomes aren't known yet). It's cached for the day, and the first run takes about a minute. Each pick shows the model's expected R, win %, and its three strongest drivers.
+
+**Limits.** Markets change, so re-run the validation monthly and switch engines if the AI's edge fades. The test uses today's index members (survivorship bias applies to all engines equally). The model learns only from prices and volumes, because those are the only data with years of free history.
